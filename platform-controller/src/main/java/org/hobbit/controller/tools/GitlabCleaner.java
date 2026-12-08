@@ -87,8 +87,24 @@ public class GitlabCleaner {
 
         List<ProjectClassification> projectsForDeletion = new ArrayList<>();
         List<ProjectClassification> projectsToRetain = new ArrayList<>();
+        classifyProjects(gitProjects, api, projectsForDeletion, projectsToRetain);
 
-        for (GitlabProject project : gitProjects) {
+        logClassifications("Projects identified for deletion", projectsForDeletion);
+        logClassifications("Projects retained", projectsToRetain);
+        LOGGER.info("Classification summary: total={}, deletion candidates={}, retained={}, dryRun={}",
+                gitProjects.size(), projectsForDeletion.size(), projectsToRetain.size(), dryRun);
+
+        DeletionResult deletionResult = processDeletionCandidates(projectsForDeletion, api);
+
+        CleanupReport report = new CleanupReport(projectsForDeletion, projectsToRetain, dryRun,
+                deletionResult.deletedCount, deletionResult.failureCount, ScanStatus.SUCCESS, null);
+        logCleanupSummary(report);
+        return report;
+    }
+
+    private void classifyProjects(List<GitlabProject> projects, GitlabAPI api,
+            List<ProjectClassification> projectsForDeletion, List<ProjectClassification> projectsToRetain) {
+        for (GitlabProject project : projects) {
             ProjectClassification classification = classifyProject(project, api);
             if (classification.getClassification() == Classification.DELETION_CANDIDATE) {
                 projectsForDeletion.add(classification);
@@ -96,17 +112,14 @@ public class GitlabCleaner {
                 projectsToRetain.add(classification);
             }
         }
+    }
 
-        logClassifications("Projects identified for deletion", projectsForDeletion);
-        logClassifications("Projects retained", projectsToRetain);
-        LOGGER.info("Classification summary: total={}, deletion candidates={}, retained={}, dryRun={}",
-                gitProjects.size(), projectsForDeletion.size(), projectsToRetain.size(), dryRun);
-
+    private DeletionResult processDeletionCandidates(List<ProjectClassification> projectsForDeletion,
+            GitlabAPI api) {
         int deletedCount = 0;
-        int deletionFailureCount = 0;
+        int failureCount = 0;
         // Only projects that passed every classification safeguard are allowed to reach the deletion API.
         for (ProjectClassification classification : projectsForDeletion) {
-            GitlabProject project = classification.getProject();
             if (dryRun) {
                 LOGGER.info("DRY RUN: would delete project id={} name={}", classification.getProjectId(),
                         classification.getProjectName());
@@ -116,20 +129,16 @@ public class GitlabCleaner {
             try {
                 LOGGER.info("Deleting project id={} name={}...", classification.getProjectId(),
                         classification.getProjectName());
-                deleteProject(project, api);
+                deleteProject(classification.getProject(), api);
                 // GitLab may complete deletion asynchronously; this counts accepted API requests, not physical removal.
                 ++deletedCount;
             } catch (Exception e) {
-                ++deletionFailureCount;
+                ++failureCount;
                 LOGGER.error("Could not delete project id=" + classification.getProjectId() + " name="
                         + classification.getProjectName() + ".", e);
             }
         }
-
-        CleanupReport report = new CleanupReport(projectsForDeletion, projectsToRetain, dryRun, deletedCount,
-                deletionFailureCount, ScanStatus.SUCCESS, null);
-        logCleanupSummary(report);
-        return report;
+        return new DeletionResult(deletedCount, failureCount);
     }
 
     protected List<GitlabProject> getProjects(GitlabAPI api) throws IOException {
@@ -194,11 +203,30 @@ public class GitlabCleaner {
         }
 
         RepositoryInspection repositoryInspection = inspectRepository(project, api);
-        if (repositoryInspection.status == RepositoryStatus.DESCRIPTOR_PRESENT) {
-            return new ProjectClassification(project, Classification.RETAINED_DESCRIPTOR,
-                    repositoryInspection.reason);
+        ProjectClassification classification = classifyDescriptor(project, repositoryInspection);
+        if (classification != null) {
+            return classification;
         }
+        classification = classifyAge(project);
+        if (classification != null) {
+            return classification;
+        }
+        classification = classifyContainerImages(project, api);
+        if (classification != null) {
+            return classification;
+        }
+        return classifyRepository(project, repositoryInspection);
+    }
 
+    private ProjectClassification classifyDescriptor(GitlabProject project,
+            RepositoryInspection repositoryInspection) {
+        if (repositoryInspection.status != RepositoryStatus.DESCRIPTOR_PRESENT) {
+            return null;
+        }
+        return new ProjectClassification(project, Classification.RETAINED_DESCRIPTOR, repositoryInspection.reason);
+    }
+
+    private ProjectClassification classifyAge(GitlabProject project) {
         AgeInspection ageInspection = inspectAge(project);
         if (ageInspection.status == AgeStatus.RECENT) {
             return new ProjectClassification(project, Classification.RETAINED_RECENT, ageInspection.reason);
@@ -206,7 +234,10 @@ public class GitlabCleaner {
         if (ageInspection.status == AgeStatus.UNCERTAIN) {
             return new ProjectClassification(project, Classification.RETAINED_UNCERTAIN, ageInspection.reason);
         }
+        return null;
+    }
 
+    private ProjectClassification classifyContainerImages(GitlabProject project, GitlabAPI api) {
         ImageInspection imageInspection = inspectContainerImages(project, api);
         if (imageInspection.status == ImageStatus.PRESENT) {
             return new ProjectClassification(project, Classification.RETAINED_CONTAINER_IMAGES,
@@ -215,7 +246,11 @@ public class GitlabCleaner {
         if (imageInspection.status == ImageStatus.UNCERTAIN) {
             return new ProjectClassification(project, Classification.RETAINED_UNCERTAIN, imageInspection.reason);
         }
+        return null;
+    }
 
+    private ProjectClassification classifyRepository(GitlabProject project,
+            RepositoryInspection repositoryInspection) {
         if (repositoryInspection.status == RepositoryStatus.UNCERTAIN) {
             return new ProjectClassification(project, Classification.RETAINED_UNCERTAIN,
                     repositoryInspection.reason);
@@ -251,30 +286,58 @@ public class GitlabCleaner {
      * project. In that case repository references are verified separately.
      */
     private RepositoryInspection inspectRepository(GitlabProject project, GitlabAPI api) {
+        DefaultBranchInspection branchInspection = inspectDefaultBranch(project, api);
+        if (branchInspection.repositoryInspection != null) {
+            return branchInspection.repositoryInspection;
+        }
+
+        RepositoryInspection descriptorInspection = inspectDescriptors(project, branchInspection.branch, api);
+        if (descriptorInspection != null) {
+            return descriptorInspection;
+        }
+        return inspectRepositoryTree(project, branchInspection.branch, api);
+    }
+
+    private DefaultBranchInspection inspectDefaultBranch(GitlabProject project, GitlabAPI api) {
         String defaultBranch = project.getDefaultBranch();
         if ((defaultBranch == null) || ("".equals(defaultBranch.trim()))) {
-            return inspectRepositoryReferences(project, api, "default branch is missing");
+            return DefaultBranchInspection.completed(
+                    inspectRepositoryReferences(project, api, "default branch is missing"));
         }
 
         final GitlabBranch branch;
         try {
             branch = getBranch(project, defaultBranch, api);
         } catch (FileNotFoundException e) {
-            return inspectRepositoryReferences(project, api,
-                    "reported default branch " + defaultBranch + " was not found");
+            return missingDefaultBranch(project, api, defaultBranch);
         } catch (GitlabAPIException e) {
             if (e.getResponseCode() == 404) {
-                return inspectRepositoryReferences(project, api,
-                        "reported default branch " + defaultBranch + " was not found");
+                return missingDefaultBranch(project, api, defaultBranch);
             }
-            return RepositoryInspection.uncertain("could not inspect default branch: " + exceptionMessage(e));
+            return DefaultBranchInspection.completed(
+                    RepositoryInspection.uncertain("could not inspect default branch: " + exceptionMessage(e)));
         } catch (Exception e) {
-            return RepositoryInspection.uncertain("could not inspect default branch: " + exceptionMessage(e));
+            return DefaultBranchInspection.completed(
+                    RepositoryInspection.uncertain("could not inspect default branch: " + exceptionMessage(e)));
         }
         if ((branch == null) || (branch.getName() == null) || ("".equals(branch.getName().trim()))) {
-            return RepositoryInspection.uncertain("default branch information is incomplete");
+            return DefaultBranchInspection.completed(
+                    RepositoryInspection.uncertain("default branch information is incomplete"));
         }
+        return DefaultBranchInspection.resolved(branch);
+    }
 
+    private DefaultBranchInspection missingDefaultBranch(GitlabProject project, GitlabAPI api,
+            String defaultBranch) {
+        return DefaultBranchInspection.completed(inspectRepositoryReferences(project, api,
+                "reported default branch " + defaultBranch + " was not found"));
+    }
+
+    /**
+     * Returns a terminal repository result when a descriptor is present or its lookup is uncertain. A {@code null}
+     * result means both descriptors were conclusively absent and repository-tree inspection should continue.
+     */
+    private RepositoryInspection inspectDescriptors(GitlabProject project, GitlabBranch branch, GitlabAPI api) {
         FileInspection systemFile = inspectFile("system.ttl", project, branch, api);
         if (systemFile.status == FileStatus.PRESENT) {
             return RepositoryInspection.descriptorPresent("system.ttl descriptor is present");
@@ -290,7 +353,10 @@ public class GitlabCleaner {
         if (benchmarkFile.status == FileStatus.UNCERTAIN) {
             return RepositoryInspection.uncertain(benchmarkFile.reason);
         }
+        return null;
+    }
 
+    private RepositoryInspection inspectRepositoryTree(GitlabProject project, GitlabBranch branch, GitlabAPI api) {
         try {
             List<GitlabRepositoryTree> repositoryTree = getRepositoryTree(project, branch.getName(), api);
             if (repositoryTree == null) {
@@ -586,6 +652,24 @@ public class GitlabCleaner {
         UNCERTAIN
     }
 
+    private static final class DefaultBranchInspection {
+        private final GitlabBranch branch;
+        private final RepositoryInspection repositoryInspection;
+
+        private DefaultBranchInspection(GitlabBranch branch, RepositoryInspection repositoryInspection) {
+            this.branch = branch;
+            this.repositoryInspection = repositoryInspection;
+        }
+
+        private static DefaultBranchInspection resolved(GitlabBranch branch) {
+            return new DefaultBranchInspection(branch, null);
+        }
+
+        private static DefaultBranchInspection completed(RepositoryInspection repositoryInspection) {
+            return new DefaultBranchInspection(null, repositoryInspection);
+        }
+    }
+
     private static final class RepositoryInspection {
         private final RepositoryStatus status;
         private final String reason;
@@ -696,12 +780,19 @@ public class GitlabCleaner {
         }
     }
 
+    private static final class DeletionResult {
+        private final int deletedCount;
+        private final int failureCount;
+
+        private DeletionResult(int deletedCount, int failureCount) {
+            this.deletedCount = deletedCount;
+            this.failureCount = failureCount;
+        }
+    }
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static final class RegistryRepository {
         private Integer id;
-
-        public RegistryRepository() {
-        }
 
         public Integer getId() {
             return id;
@@ -715,9 +806,6 @@ public class GitlabCleaner {
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static final class RegistryTag {
         private String name;
-
-        public RegistryTag() {
-        }
 
         public String getName() {
             return name;
